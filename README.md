@@ -102,5 +102,13 @@ Claude will automatically:
 
 ---
 
+## 🔁 Reliability
+- Transient Telegram failures (HTTP 429/500/502/503/504) retried up to 3 times, waiting the `parameters.retry_after` value on 429.
+- Markdown rejected by Telegram ("can't parse entities") resends once as plain text instead of failing.
+- `create_forum_topic` validates name length 1-128; `edit_forum_topic` requires a name or icon emoji.
+
+---
+
+
 ## 📄 License
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.

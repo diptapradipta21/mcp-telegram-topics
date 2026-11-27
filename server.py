@@ -33,26 +33,6 @@ class ConfigError(Exception):
     pass
 
 
-def retry_on_transient_error(max_retries: int = 3, backoff_factor: float = 1.5) -> Callable:
-    """Decorator: retry on transient Telegram API errors."""
-    def decorator(fn: Callable) -> Callable:
-        @wraps(fn)
-        def wrapper(*args, **kwargs):
-            for attempt in range(max_retries):
-                try:
-                    return fn(*args, **kwargs)
-                except urllib.error.HTTPError as e:
-                    if e.code not in {429, 500, 503}:
-                        raise
-                    if attempt == max_retries - 1:
-                        raise
-                    wait_time = backoff_factor ** attempt
-                    logger.warning(f"Transient HTTP {e.code}, retry {attempt+1}/{max_retries} in {wait_time}s")
-                    time.sleep(wait_time)
-            return None
-        return wrapper
-    return decorator
-
 try:
     from mcp.server.mcpserver import MCPServer
     from mcp.types import ToolAnnotations
@@ -92,33 +72,52 @@ def get_config() -> tuple[str, str]:
     return bot_token, chat_id
 
 
-@retry_on_transient_error(max_retries=3, backoff_factor=1.5)
-def make_telegram_request(endpoint: str, payload: dict) -> dict[str, Any]:
-    """Execute Telegram API request with retry on transient errors."""
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
+
+def _retry_delay(error_body: str, attempt: int, backoff_factor: float = 1.5) -> float:
+    """Seconds to wait: Telegram retry_after first, then Retry-After, then backoff."""
+    try:
+        retry_after = json.loads(error_body).get("parameters", {}).get("retry_after")
+        if retry_after is not None:
+            return max(0.0, float(retry_after))
+    except Exception:
+        pass
+    return backoff_factor ** (attempt - 1)
+
+
+def make_telegram_request(endpoint: str, payload: dict, max_retries: int = 3) -> dict[str, Any]:
+    """Execute Telegram API request, retrying 429/5xx and honouring retry_after."""
     bot_token, _ = get_config()
     url = f"https://api.telegram.org/bot{bot_token}/{endpoint}"
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
     logger.debug(f"Telegram API {endpoint}")
     start = time.perf_counter()
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            result = json.loads(resp.read().decode("utf-8"))
-            elapsed = time.perf_counter() - start
-            logger.debug(f"Telegram API {endpoint} completed in {elapsed:.2f}s")
-            return result
-    except urllib.error.HTTPError as e:
-        err_msg = e.read().decode("utf-8")
+    for attempt in range(1, max_retries + 1):
         try:
-            parsed = json.loads(err_msg)
-            error_detail = parsed.get("description", err_msg)
-        except Exception:
-            error_detail = err_msg
-        logger.error(f"Telegram API {endpoint} failed: {error_detail}")
-        raise TelegramAPIError(f"HTTP {e.code}: {error_detail}")
-    except Exception as e:
-        logger.error(f"Telegram API {endpoint} network error: {str(e)}")
-        raise TelegramAPIError(f"Network error: {str(e)}")
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                result = json.loads(resp.read().decode("utf-8"))
+                elapsed = time.perf_counter() - start
+                logger.debug(f"Telegram API {endpoint} completed in {elapsed:.2f}s")
+                return result
+        except urllib.error.HTTPError as e:
+            err_msg = e.read().decode("utf-8", errors="replace")
+            try:
+                error_detail = json.loads(err_msg).get("description", err_msg)
+            except Exception:
+                error_detail = err_msg
+            if e.code in RETRYABLE_STATUS and attempt < max_retries:
+                wait_time = _retry_delay(err_msg, attempt)
+                logger.warning(f"Transient HTTP {e.code}, retry {attempt}/{max_retries} in {wait_time}s")
+                time.sleep(wait_time)
+                continue
+            logger.error(f"Telegram API {endpoint} failed: {error_detail}")
+            raise TelegramAPIError(f"HTTP {e.code}: {error_detail}")
+        except Exception as e:
+            logger.error(f"Telegram API {endpoint} network error: {str(e)}")
+            raise TelegramAPIError(f"Network error: {str(e)}")
+    raise TelegramAPIError("Exhausted retries")
 
 
 @app.tool(
@@ -147,10 +146,20 @@ def send_topic_message(thread_id: int, message: str, parse_mode: str = "Markdown
     if parse_mode and parse_mode.lower() != "none":
         payload["parse_mode"] = parse_mode
 
-    res = make_telegram_request("sendMessage", payload)
+    plain_fallback = False
+    try:
+        res = make_telegram_request("sendMessage", payload)
+    except TelegramAPIError as e:
+        if "parse entities" not in str(e) or "parse_mode" not in payload:
+            raise
+        logger.warning("Retrying sendMessage without parse_mode: Telegram rejected the markup")
+        payload.pop("parse_mode")
+        plain_fallback = True
+        res = make_telegram_request("sendMessage", payload)
     if res.get("ok"):
         msg_id = res["result"]["message_id"]
-        return f"Successfully sent message (ID: {msg_id}) to topic thread {thread_id}."
+        note = " (sent as plain text: Telegram rejected the markup)" if plain_fallback else ""
+        return f"Successfully sent message (ID: {msg_id}) to topic thread {thread_id}.{note}"
     return f"Failed to send message: {res.get('error', 'Unknown error')}"
 
 
@@ -172,6 +181,10 @@ def create_forum_topic(name: str, icon_color: int = 7322096, icon_custom_emoji_i
                     Colors: Blue (7322096), Amber (16775294), Emerald (9367192), Red (16766590), Purple (13338331).
         icon_custom_emoji_id: Optional Telegram custom emoji identifier.
     """
+    name = (name or "").strip()
+    if not 1 <= len(name) <= 128:
+        return "Failed to create topic: name must be 1-128 characters after trimming whitespace."
+
     _, chat_id = get_config()
     payload = {
         "chat_id": chat_id,
@@ -205,6 +218,9 @@ def edit_forum_topic(thread_id: int, name: Optional[str] = None, icon_custom_emo
         name: New title for the topic.
         icon_custom_emoji_id: New custom emoji ID for the icon.
     """
+    if not name and not icon_custom_emoji_id:
+        return "Failed to edit topic: pass name or icon_custom_emoji_id (Telegram rejects empty edits)."
+
     _, chat_id = get_config()
     payload = {"chat_id": chat_id, "message_thread_id": thread_id}
     if name:

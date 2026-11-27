@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 import json
+import io
+import urllib.error
 import unittest
 from unittest.mock import patch, MagicMock
 from pathlib import Path
@@ -145,6 +147,71 @@ class TestTelegramTopicsMCP(unittest.TestCase):
 
         res = server.check_bot_health()
         self.assertIn("Bot auth failure: Unauthorized", res)
+
+    def _http_error(self, code, body):
+        return urllib.error.HTTPError(
+            url="https://api.telegram.org/bot123/sendMessage",
+            code=code,
+            msg="err",
+            hdrs=None,
+            fp=io.BytesIO(json.dumps(body).encode("utf-8")),
+        )
+
+    @patch("server.time.sleep")
+    @patch("urllib.request.urlopen")
+    def test_429_honours_retry_after_and_retries(self, mock_urlopen, mock_sleep):
+        err = self._http_error(429, {"ok": False, "description": "Too Many Requests", "parameters": {"retry_after": 7}})
+        ok = MagicMock()
+        ok.read.return_value = json.dumps({"ok": True, "result": {"message_id": 5}}).encode("utf-8")
+        ok.__enter__.return_value = ok
+        mock_urlopen.side_effect = [err, ok]
+        try:
+            res = server.send_topic_message(141, "hi")
+            self.assertIn("ID: 5", res)
+            mock_sleep.assert_called_once_with(7.0)
+        finally:
+            err.close()
+
+    @patch("server.time.sleep")
+    @patch("urllib.request.urlopen")
+    def test_400_not_retried(self, mock_urlopen, mock_sleep):
+        err = self._http_error(400, {"ok": False, "description": "Bad Request: chat not found"})
+        mock_urlopen.side_effect = err
+        try:
+            with self.assertRaises(server.TelegramAPIError):
+                server.send_topic_message(141, "hi")
+            mock_sleep.assert_not_called()
+            self.assertEqual(mock_urlopen.call_count, 1)
+        finally:
+            err.close()
+
+    @patch("urllib.request.urlopen")
+    def test_markdown_rejection_falls_back_to_plain_text(self, mock_urlopen):
+        err = self._http_error(400, {"ok": False, "description": "Bad Request: can not parse entities in message text"})
+        ok = MagicMock()
+        ok.read.return_value = json.dumps({"ok": True, "result": {"message_id": 6}}).encode("utf-8")
+        ok.__enter__.return_value = ok
+        mock_urlopen.side_effect = [err, ok]
+        try:
+            res = server.send_topic_message(141, "under_score text")
+            self.assertIn("plain text", res)
+            self.assertEqual(mock_urlopen.call_count, 2)
+            self.assertNotIn("parse_mode", json.loads(mock_urlopen.call_args_list[1][0][0].data.decode("utf-8")))
+        finally:
+            err.close()
+
+    def test_edit_topic_without_changes_is_rejected_locally(self):
+        with patch("server.make_telegram_request") as mock_req:
+            res = server.edit_forum_topic(141)
+            self.assertIn("Failed to edit topic", res)
+            mock_req.assert_not_called()
+
+    def test_create_topic_rejects_blank_name(self):
+        with patch("server.make_telegram_request") as mock_req:
+            res = server.create_forum_topic("   ")
+            self.assertIn("Failed to create topic", res)
+            mock_req.assert_not_called()
+
 
 if __name__ == "__main__":
 
