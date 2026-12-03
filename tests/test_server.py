@@ -5,6 +5,8 @@ import urllib.error
 import unittest
 from unittest.mock import patch, MagicMock
 from pathlib import Path
+import os
+import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -211,6 +213,18 @@ class TestTelegramTopicsMCP(unittest.TestCase):
             res = server.create_forum_topic("   ")
             self.assertIn("Failed to create topic", res)
             mock_req.assert_not_called()
+
+
+class TestCliConfigError(unittest.TestCase):
+    def test_missing_config_exits_cleanly_without_traceback(self):
+        env = {"PATH": os.environ.get("PATH", "")}
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parent.parent / "server.py"), "--check"],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Configuration error", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
 
 
 if __name__ == "__main__":

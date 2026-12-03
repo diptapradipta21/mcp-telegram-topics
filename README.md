@@ -63,6 +63,8 @@ export TELEGRAM_CHAT_ID="-100xxxxxxxxxx"
 export TELEGRAM_TOPIC_MAP='{"ENGINEERING": 1760, "MARKETING": 137, "GENERAL": 1}'
 ```
 
+Diagnostics run from the same file: `python3 server.py --check` verifies the bot token and forum access, `--list-routes` prints the `TELEGRAM_TOPIC_MAP` mapping, and `--send-test <thread_id>` posts a ping into a topic. A missing token or chat ID exits with code 2 and a one-line message instead of a traceback.
+
 ---
 
 ### 3. Integration with Claude Desktop

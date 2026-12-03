@@ -453,5 +453,12 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    import sys
+
+    try:
+        main()
+    except ConfigError as exc:
+        print(f"[-] Configuration error: {exc}", file=sys.stderr)
+        print("    Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID, then retry.", file=sys.stderr)
+        sys.exit(2)
 
