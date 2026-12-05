@@ -27,7 +27,7 @@ This MCP server gives Claude **native tools** to:
 
 | Tool | Parameters | Description |
 | :--- | :--- | :--- |
-| `send_topic_message` | `thread_id`, `message`, `parse_mode` | Posts formatted Markdown or text into a specific topic thread. |
+| `send_topic_message` | `thread_id`, `message`, `parse_mode` | Posts formatted Markdown or text into a specific topic thread. Messages over Telegram's 4096-character limit are split into numbered parts automatically. |
 | `create_forum_topic`| `name`, `icon_color`, `icon_custom_emoji_id` | Spawns a new forum topic in your Telegram supergroup. |
 | `edit_forum_topic`  | `thread_id`, `name`, `icon_custom_emoji_id` | Renames a topic or updates its icon. |
 | `close_forum_topic` | `thread_id` | Marks a topic as closed/archived. |

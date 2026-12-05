@@ -215,6 +215,34 @@ class TestTelegramTopicsMCP(unittest.TestCase):
             mock_req.assert_not_called()
 
 
+    def test_split_message_respects_limit(self):
+        text = ("line of words " * 800).strip()
+        parts = server.split_message(text, limit=4096)
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(all(len(p) <= 4096 for p in parts))
+        self.assertEqual(" ".join(parts).split(), text.split())
+
+    @patch("urllib.request.urlopen")
+    def test_long_message_is_sent_in_parts(self, mock_urlopen):
+        responses = []
+        for msg_id in (11, 12):
+            m = MagicMock()
+            m.read.return_value = json.dumps({"ok": True, "result": {"message_id": msg_id}}).encode("utf-8")
+            m.__enter__.return_value = m
+            responses.append(m)
+        mock_urlopen.side_effect = responses
+
+        res = server.send_topic_message(141, "a" * 3000 + " " + "b" * 3000)
+        self.assertIn("in 2 parts", res)
+        self.assertIn("11, 12", res)
+        payloads = [json.loads(call.args[0].data.decode("utf-8")) for call in mock_urlopen.call_args_list]
+        self.assertEqual(len(payloads), 2)
+        self.assertTrue(all(len(p["text"]) <= 4096 for p in payloads))
+
+    def test_empty_message_rejected(self):
+        with self.assertRaises(ValueError):
+            server.send_topic_message(141, "   ")
+
 class TestCliConfigError(unittest.TestCase):
     def test_missing_config_exits_cleanly_without_traceback(self):
         env = {"PATH": os.environ.get("PATH", "")}
@@ -225,7 +253,6 @@ class TestCliConfigError(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("Configuration error", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
-
 
 if __name__ == "__main__":
 

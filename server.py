@@ -120,24 +120,32 @@ def make_telegram_request(endpoint: str, payload: dict, max_retries: int = 3) ->
     raise TelegramAPIError("Exhausted retries")
 
 
-@app.tool(
-    annotations=ToolAnnotations(
-        read_only_hint=False,
-        destructive_hint=False,
-        idempotent_hint=False,
-        open_world_hint=True,
-    )
-)
-def send_topic_message(thread_id: int, message: str, parse_mode: str = "Markdown") -> str:
-    """
-    Send a message or notification to a specific Telegram forum topic thread.
+TELEGRAM_MAX_LEN = 4096
 
-    Args:
-        thread_id: The target forum topic message_thread_id.
-        message: The text content to post (supports Markdown formatting).
-        parse_mode: Formatting parser (default 'Markdown', or 'HTML', or 'None').
-    """
-    _, chat_id = get_config()
+
+def split_message(text: str, limit: int = TELEGRAM_MAX_LEN) -> list[str]:
+    """Split text into Telegram-sized chunks, preferring newline then space breaks."""
+    if len(text) <= limit:
+        return [text]
+    parts: list[str] = []
+    remaining = text
+    while len(remaining) > limit:
+        cut = remaining.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = remaining.rfind(" ", 0, limit)
+        if cut < limit // 2:
+            cut = limit  # single long token: hard split
+        part = remaining[:cut].rstrip()
+        if part:
+            parts.append(part)
+        remaining = remaining[cut:].lstrip("\n")
+    if remaining:
+        parts.append(remaining)
+    return parts
+
+
+def _send_chunk(chat_id: str, thread_id: int, message: str, parse_mode: str) -> tuple[int, bool]:
+    """Send one already-sized chunk. Returns (message_id, used_plain_fallback)."""
     payload = {
         "chat_id": chat_id,
         "message_thread_id": thread_id,
@@ -156,11 +164,45 @@ def send_topic_message(thread_id: int, message: str, parse_mode: str = "Markdown
         payload.pop("parse_mode")
         plain_fallback = True
         res = make_telegram_request("sendMessage", payload)
-    if res.get("ok"):
-        msg_id = res["result"]["message_id"]
-        note = " (sent as plain text: Telegram rejected the markup)" if plain_fallback else ""
-        return f"Successfully sent message (ID: {msg_id}) to topic thread {thread_id}.{note}"
-    return f"Failed to send message: {res.get('error', 'Unknown error')}"
+    if not res.get("ok"):
+        raise TelegramAPIError(f"Failed to send message: {res.get('error', 'Unknown error')}")
+    return res["result"]["message_id"], plain_fallback
+
+
+@app.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=True,
+    )
+)
+def send_topic_message(thread_id: int, message: str, parse_mode: str = "Markdown") -> str:
+    """
+    Send a message or notification to a specific Telegram forum topic thread.
+
+    Args:
+        thread_id: The target forum topic message_thread_id.
+        message: The text content to post (supports Markdown formatting).
+        parse_mode: Formatting parser (default 'Markdown', or 'HTML', or 'None').
+    """
+    _, chat_id = get_config()
+    if not message or not message.strip():
+        raise ValueError("message must not be empty")
+
+    chunks = split_message(message)
+    ids: list[int] = []
+    fallback = False
+    for chunk in chunks:
+        msg_id, chunk_fallback = _send_chunk(chat_id, thread_id, chunk, parse_mode)
+        ids.append(msg_id)
+        fallback = fallback or chunk_fallback
+
+    note = " (sent as plain text: Telegram rejected the markup)" if fallback else ""
+    if len(ids) == 1:
+        return f"Successfully sent message (ID: {ids[0]}) to topic thread {thread_id}.{note}"
+    joined = ", ".join(str(i) for i in ids)
+    return f"Successfully sent message in {len(ids)} parts (IDs: {joined}) to topic thread {thread_id}.{note}"
 
 
 @app.tool(
