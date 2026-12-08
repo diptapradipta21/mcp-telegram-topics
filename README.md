@@ -27,7 +27,7 @@ This MCP server gives Claude **native tools** to:
 
 | Tool | Parameters | Description |
 | :--- | :--- | :--- |
-| `send_topic_message` | `thread_id`, `message`, `parse_mode` | Posts formatted Markdown or text into a specific topic thread. Messages over Telegram's 4096-character limit are split into numbered parts automatically. |
+| `send_topic_message` | `thread_id`, `message`, `parse_mode` | Posts formatted Markdown or text into a specific topic thread. Messages over Telegram's 4096-character limit are split into numbered parts automatically, and a split never leaves a fenced code block dangling: the chunk is closed and reopened so each part renders. `parse_mode` accepts `Markdown`, `MarkdownV2`, `HTML` (case-insensitive) or `None`; anything else is rejected before a request is made. |
 | `create_forum_topic`| `name`, `icon_color`, `icon_custom_emoji_id` | Spawns a new forum topic in your Telegram supergroup. |
 | `edit_forum_topic`  | `thread_id`, `name`, `icon_custom_emoji_id` | Renames a topic or updates its icon. |
 | `close_forum_topic` | `thread_id` | Marks a topic as closed/archived. |
@@ -61,9 +61,11 @@ export TELEGRAM_BOT_TOKEN="your_bot_token"
 export TELEGRAM_CHAT_ID="-100xxxxxxxxxx"
 # Optional topic routing shortcut:
 export TELEGRAM_TOPIC_MAP='{"ENGINEERING": 1760, "MARKETING": 137, "GENERAL": 1}'
+# Optional: DEBUG / INFO / WARNING / ERROR (default WARNING)
+export TELEGRAM_LOG_LEVEL="WARNING"
 ```
 
-Diagnostics run from the same file: `python3 server.py --check` verifies the bot token and forum access, `--list-routes` prints the `TELEGRAM_TOPIC_MAP` mapping, and `--send-test <thread_id>` posts a ping into a topic. A missing token or chat ID exits with code 2 and a one-line message instead of a traceback.
+Diagnostics run from the same file: `python3 server.py --check` verifies the bot token and forum access, `--list-routes` prints the `TELEGRAM_TOPIC_MAP` mapping, `--send-test <thread_id>` posts a ping into a topic, and `--version` prints the release. A missing token or chat ID exits with code 2; a rejected token or unreachable API exits with code 1 and a one-line message. Neither path prints a traceback, so a cron wrapper can branch on the exit code alone.
 
 ---
 
@@ -104,9 +106,21 @@ Claude will automatically:
 
 ---
 
+## 🧪 Testing
+
+```bash
+python3 -m unittest discover tests -v
+```
+
+37 tests, no live bot and no network required: the Telegram API is mocked, and message splitting, retry budgeting and the CLI exit codes are unit-tested.
+
+---
+
 ## 🔁 Reliability
-- Transient Telegram failures (HTTP 429/500/502/503/504) retried up to 3 times, waiting the `parameters.retry_after` value on 429.
-- Markdown rejected by Telegram ("can't parse entities") resends once as plain text instead of failing.
+- Transient Telegram failures (HTTP 429/500/502/503/504) retried up to 3 times, waiting the `parameters.retry_after` value on 429 — or the `Retry-After` HTTP header when the body carries no hint. Every wait is clamped to 60s: a 429 that asks for an hour would otherwise stall the agent mid-turn.
+- Markdown rejected by Telegram ("can't parse entities") resends once as plain text instead of failing, and the result string notes that delivery fell back to plain text, so the caller knows formatting was lost.
+- Long messages split on newlines, then spaces, then a hard cut, and code blocks are closed and reopened across the boundary.
+- `thread_id` must be a positive integer; `0`, negatives and non-numeric values are refused locally instead of surfacing as a Telegram 400.
 - `create_forum_topic` validates name length 1-128; `edit_forum_topic` requires a name or icon emoji.
 
 ---

@@ -14,9 +14,16 @@ from functools import wraps
 from typing import Any, Callable, Optional
 
 
+def get_log_level() -> int:
+    """Read TELEGRAM_LOG_LEVEL, defaulting to WARNING so stdio MCP traffic stays clean."""
+    raw = (os.environ.get("TELEGRAM_LOG_LEVEL") or "WARNING").strip().upper()
+    level = getattr(logging, raw, None)
+    return level if isinstance(level, int) else logging.WARNING
+
+
 # Configure structured logging
 logger = logging.getLogger("telegram-topics-mcp")
-logger.setLevel(logging.DEBUG)
+logger.setLevel(get_log_level())
 if not logger.handlers:
     handler = logging.StreamHandler()
     handler.setFormatter(logging.Formatter("[%(levelname)s] %(name)s: %(message)s"))
@@ -31,6 +38,9 @@ class TelegramAPIError(Exception):
 class ConfigError(Exception):
     """Raised when environment config is invalid."""
     pass
+
+
+__version__ = "0.3.0"
 
 
 try:
@@ -73,17 +83,40 @@ def get_config() -> tuple[str, str]:
 
 
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+MAX_RETRY_WAIT_SECONDS = 60.0
 
 
-def _retry_delay(error_body: str, attempt: int, backoff_factor: float = 1.5) -> float:
-    """Seconds to wait: Telegram retry_after first, then Retry-After, then backoff."""
+def _retry_delay(
+    error_body: str,
+    attempt: int,
+    backoff_factor: float = 1.5,
+    headers: Any = None,
+) -> float:
+    """Seconds to wait: Telegram retry_after first, then Retry-After, then backoff.
+
+    Every value is clamped to MAX_RETRY_WAIT_SECONDS: a 429 can carry
+    retry_after=3600, and sleeping an hour would block the agent's turn.
+    """
+    candidates: list[float] = []
     try:
         retry_after = json.loads(error_body).get("parameters", {}).get("retry_after")
         if retry_after is not None:
-            return max(0.0, float(retry_after))
+            candidates.append(float(retry_after))
     except Exception:
         pass
-    return backoff_factor ** (attempt - 1)
+    if headers is not None:
+        try:
+            header_value = headers.get("Retry-After")
+        except AttributeError:
+            header_value = None
+        if header_value:
+            try:
+                candidates.append(float(str(header_value).strip()))
+            except (TypeError, ValueError):
+                pass
+    if candidates:
+        return min(max(0.0, candidates[0]), MAX_RETRY_WAIT_SECONDS)
+    return min(backoff_factor ** (attempt - 1), MAX_RETRY_WAIT_SECONDS)
 
 
 def make_telegram_request(endpoint: str, payload: dict, max_retries: int = 3) -> dict[str, Any]:
@@ -108,7 +141,7 @@ def make_telegram_request(endpoint: str, payload: dict, max_retries: int = 3) ->
             except Exception:
                 error_detail = err_msg
             if e.code in RETRYABLE_STATUS and attempt < max_retries:
-                wait_time = _retry_delay(err_msg, attempt)
+                wait_time = _retry_delay(err_msg, attempt, headers=getattr(e, "headers", None))
                 logger.warning(f"Transient HTTP {e.code}, retry {attempt}/{max_retries} in {wait_time}s")
                 time.sleep(wait_time)
                 continue
@@ -121,38 +154,112 @@ def make_telegram_request(endpoint: str, payload: dict, max_retries: int = 3) ->
 
 
 TELEGRAM_MAX_LEN = 4096
+FENCE = "```"
+VALID_PARSE_MODES = {"markdown": "Markdown", "markdownv2": "MarkdownV2", "html": "HTML"}
+
+
+def normalize_parse_mode(parse_mode: Optional[str]) -> Optional[str]:
+    """Map a caller's parse mode to Telegram's canonical spelling.
+
+    Telegram only accepts 'Markdown', 'MarkdownV2' and 'HTML' verbatim, so
+    'markdownv2' or 'html' would fail with a 400 that looks like a content bug.
+    Unknown values raise ValueError instead of being forwarded blindly.
+    """
+    if not parse_mode:
+        return None
+    key = str(parse_mode).strip().lower()
+    if key in ("none", "plain", "plaintext", "text"):
+        return None
+    if key not in VALID_PARSE_MODES:
+        raise ValueError(
+            f"parse_mode must be one of {sorted(VALID_PARSE_MODES)} or 'None', got {parse_mode!r}"
+        )
+    return VALID_PARSE_MODES[key]
+
+
+def _fence_parity(text: str) -> int:
+    """1 when a ``` fence is still open at the end of text, else 0."""
+    return text.count(FENCE) % 2
+
+
+def _choose_cut(text: str, budget: int) -> int:
+    """Best break point within budget: newline, then space, then a hard cut."""
+    cut = text.rfind("\n", 0, budget)
+    if cut < budget // 2:
+        cut = text.rfind(" ", 0, budget)
+    if cut < budget // 2:
+        cut = budget
+    return max(1, cut)
+
+
+def _chunk_len(text: str, reopened: bool) -> int:
+    """Exact length text would occupy as one chunk, including fence padding."""
+    prefix = FENCE + "\n" if reopened else ""
+    closing = "\n" + FENCE if _fence_parity(prefix + text) else ""
+    return len(prefix) + len(text) + len(closing)
 
 
 def split_message(text: str, limit: int = TELEGRAM_MAX_LEN) -> list[str]:
-    """Split text into Telegram-sized chunks, preferring newline then space breaks."""
+    """Split text into Telegram-sized chunks without leaving a code fence dangling.
+
+    Chunks break on newlines first, then spaces, then a hard cut. A chunk that
+    would end inside a ``` block gets its own closing fence and the next chunk
+    reopens it, so every part renders as valid Markdown on its own instead of
+    failing with 'can not parse entities' and silently degrading to plain text.
+    """
     if len(text) <= limit:
         return [text]
+    min_limit = len(FENCE) * 2 + 4
+    if limit <= min_limit:
+        raise ValueError(f"limit must be greater than {min_limit} characters")
+
     parts: list[str] = []
     remaining = text
-    while len(remaining) > limit:
-        cut = remaining.rfind("\n", 0, limit)
-        if cut < limit // 2:
-            cut = remaining.rfind(" ", 0, limit)
-        if cut < limit // 2:
-            cut = limit  # single long token: hard split
-        part = remaining[:cut].rstrip()
-        if part:
-            parts.append(part)
+    reopened = False
+    while _chunk_len(remaining, reopened) > limit:
+        prefix = FENCE + "\n" if reopened else ""
+        budget = limit - len(prefix)
+        cut = _choose_cut(remaining, budget)
+        body = remaining[:cut]
+        closing = "\n" + FENCE if _fence_parity(prefix + body) else ""
+        if len(prefix) + len(body.rstrip()) + len(closing) > limit:
+            cut = _choose_cut(remaining, budget - len(closing))
+            body = remaining[:cut]
+            closing = "\n" + FENCE if _fence_parity(prefix + body) else ""
+        chunk = prefix + body.rstrip() + closing
+        if chunk.strip():
+            parts.append(chunk)
+        reopened = bool(closing)
         remaining = remaining[cut:].lstrip("\n")
-    if remaining:
-        parts.append(remaining)
+    if remaining.strip():
+        tail = (FENCE + "\n" if reopened else "") + remaining
+        if _fence_parity(tail):
+            tail += "\n" + FENCE
+        parts.append(tail)
     return parts
 
 
-def _send_chunk(chat_id: str, thread_id: int, message: str, parse_mode: str) -> tuple[int, bool]:
+def _coerce_thread_id(thread_id: Any) -> Optional[int]:
+    """Return a positive integer thread id, or None when the value cannot be one."""
+    if isinstance(thread_id, bool):
+        return None
+    try:
+        value = int(str(thread_id).strip())
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def _send_chunk(chat_id: str, thread_id: int, message: str, parse_mode: Optional[str]) -> tuple[int, bool]:
     """Send one already-sized chunk. Returns (message_id, used_plain_fallback)."""
     payload = {
         "chat_id": chat_id,
         "message_thread_id": thread_id,
         "text": message
     }
-    if parse_mode and parse_mode.lower() != "none":
-        payload["parse_mode"] = parse_mode
+    canonical_mode = normalize_parse_mode(parse_mode)
+    if canonical_mode:
+        payload["parse_mode"] = canonical_mode
 
     plain_fallback = False
     try:
@@ -190,19 +297,23 @@ def send_topic_message(thread_id: int, message: str, parse_mode: str = "Markdown
     if not message or not message.strip():
         raise ValueError("message must not be empty")
 
+    thread = _coerce_thread_id(thread_id)
+    if thread is None:
+        return f"Failed to send message: thread_id must be a positive integer, got {thread_id!r}."
+
     chunks = split_message(message)
     ids: list[int] = []
     fallback = False
     for chunk in chunks:
-        msg_id, chunk_fallback = _send_chunk(chat_id, thread_id, chunk, parse_mode)
+        msg_id, chunk_fallback = _send_chunk(chat_id, thread, chunk, parse_mode)
         ids.append(msg_id)
         fallback = fallback or chunk_fallback
 
     note = " (sent as plain text: Telegram rejected the markup)" if fallback else ""
     if len(ids) == 1:
-        return f"Successfully sent message (ID: {ids[0]}) to topic thread {thread_id}.{note}"
+        return f"Successfully sent message (ID: {ids[0]}) to topic thread {thread}.{note}"
     joined = ", ".join(str(i) for i in ids)
-    return f"Successfully sent message in {len(ids)} parts (IDs: {joined}) to topic thread {thread_id}.{note}"
+    return f"Successfully sent message in {len(ids)} parts (IDs: {joined}) to topic thread {thread}.{note}"
 
 
 @app.tool(
@@ -456,10 +567,14 @@ def main() -> None:
     parser.add_argument("--list-routes", action="store_true", help="Print mapped forum topics from TELEGRAM_TOPIC_MAP")
     parser.add_argument("--send-test", type=int, metavar="THREAD_ID", help="Send a test message to the specified thread ID")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON for diagnostic checks")
+    parser.add_argument("--version", action="version", version=f"mcp-telegram-topics {__version__}")
     args = parser.parse_args()
 
     if args.check:
-        res = check_bot_health()
+        try:
+            res = check_bot_health()
+        except TelegramAPIError as exc:
+            res = f"Bot auth failure: {exc}"
         ok = res.startswith("Bot Healthy")
         if args.json:
             print(json.dumps({"ok": ok, "detail": res}, indent=2))
@@ -482,7 +597,10 @@ def main() -> None:
         sys.exit(0)
 
     if args.send_test is not None:
-        res = send_topic_message(args.send_test, "Ping from mcp-telegram-topics CLI diagnostic")
+        try:
+            res = send_topic_message(args.send_test, "Ping from mcp-telegram-topics CLI diagnostic")
+        except TelegramAPIError as exc:
+            res = f"Failed to send message: {exc}"
         ok = res.startswith("Successfully sent message")
         if args.json:
             print(json.dumps({"ok": ok, "detail": res}, indent=2))

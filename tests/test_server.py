@@ -254,6 +254,134 @@ class TestCliConfigError(unittest.TestCase):
         self.assertIn("Configuration error", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
+class TestFenceSafeSplit(unittest.TestCase):
+    FENCE = "```"
+
+    def _report(self):
+        body = "Log dump below.\n\n" + self.FENCE + "\n"
+        body += "".join(f"line of output {i}\n" for i in range(400))
+        body += self.FENCE + "\n\nDone."
+        return body
+
+    def test_every_chunk_is_under_the_limit(self):
+        parts = server.split_message(self._report())
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(all(len(p) <= server.TELEGRAM_MAX_LEN for p in parts))
+
+    def test_fences_are_closed_and_reopened(self):
+        parts = server.split_message(self._report())
+        for part in parts:
+            self.assertEqual(part.count(self.FENCE) % 2, 0, "chunk left a fence dangling")
+        self.assertTrue(any(p.startswith(self.FENCE) for p in parts[1:]), "continuation chunk did not reopen the block")
+
+    def test_no_content_is_lost(self):
+        body = self._report()
+        parts = server.split_message(body)
+        self.assertEqual("".join(parts).count("line of output"), 400)
+        self.assertTrue(parts[-1].rstrip().endswith("Done."))
+
+    def test_unclosed_fence_is_balanced(self):
+        parts = server.split_message(self.FENCE + "\n" + "x" * 5000)
+        for part in parts:
+            self.assertEqual(part.count(self.FENCE) % 2, 0)
+            self.assertTrue(len(part) <= server.TELEGRAM_MAX_LEN)
+
+    def test_shrinking_limit_below_fence_overhead_is_rejected(self):
+        with self.assertRaises(ValueError):
+            server.split_message("x" * 100, limit=8)
+
+
+class TestParseModeAndThreadId(unittest.TestCase):
+    def setUp(self):
+        self.env_patcher = patch.dict("os.environ", {
+            "TELEGRAM_BOT_TOKEN": "123456:ABC-DEF",
+            "TELEGRAM_CHAT_ID": "-1001234567890",
+        })
+        self.env_patcher.start()
+
+    def tearDown(self):
+        self.env_patcher.stop()
+
+    def test_parse_mode_is_canonicalised(self):
+        self.assertEqual(server.normalize_parse_mode("markdownv2"), "MarkdownV2")
+        self.assertEqual(server.normalize_parse_mode("HTML"), "HTML")
+        self.assertEqual(server.normalize_parse_mode(" markdown "), "Markdown")
+        self.assertIsNone(server.normalize_parse_mode("None"))
+        self.assertIsNone(server.normalize_parse_mode("plain"))
+        self.assertIsNone(server.normalize_parse_mode(""))
+
+    def test_unknown_parse_mode_is_rejected_before_any_request(self):
+        with patch("server.make_telegram_request") as mock_req:
+            with self.assertRaises(ValueError):
+                server.send_topic_message(141, "hi", parse_mode="mrkdwn")
+            mock_req.assert_not_called()
+
+    def test_thread_id_must_be_positive(self):
+        with patch("server.make_telegram_request") as mock_req:
+            self.assertIn("positive integer", server.send_topic_message(0, "hi"))
+            self.assertIn("positive integer", server.send_topic_message(-5, "hi"))
+            self.assertIn("positive integer", server.send_topic_message("abc", "hi"))
+            mock_req.assert_not_called()
+
+    def test_numeric_thread_id_string_is_accepted(self):
+        self.assertEqual(server._coerce_thread_id("141"), 141)
+        self.assertIsNone(server._coerce_thread_id(True))
+
+    @patch("urllib.request.urlopen")
+    def test_html_lowercase_reaches_api_as_canonical(self, mock_urlopen):
+        resp = MagicMock()
+        resp.read.return_value = json.dumps({"ok": True, "result": {"message_id": 7}}).encode("utf-8")
+        resp.__enter__.return_value = resp
+        mock_urlopen.return_value = resp
+
+        server.send_topic_message(141, "<b>bold</b>", parse_mode="html")
+        payload = json.loads(mock_urlopen.call_args[0][0].data.decode("utf-8"))
+        self.assertEqual(payload["parse_mode"], "HTML")
+
+
+class TestRetryBudget(unittest.TestCase):
+    def test_retry_after_header_is_honoured(self):
+        self.assertEqual(server._retry_delay("not json", 1, headers={"Retry-After": "3"}), 3.0)
+
+    def test_telegram_retry_after_wins(self):
+        body = json.dumps({"parameters": {"retry_after": 5}})
+        self.assertEqual(server._retry_delay(body, 1, headers={"Retry-After": "30"}), 5.0)
+
+    def test_wait_is_capped(self):
+        body = json.dumps({"parameters": {"retry_after": 3600}})
+        self.assertEqual(server._retry_delay(body, 1), server.MAX_RETRY_WAIT_SECONDS)
+
+    def test_backoff_still_used_without_hints(self):
+        self.assertEqual(server._retry_delay("bad", 3), 2.25)
+
+
+class TestCliDiagnostics(unittest.TestCase):
+    def test_version_flag_exits_zero(self):
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parent.parent / "server.py"), "--version"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertIn(server.__version__, result.stdout)
+
+    def test_check_reports_api_error_without_traceback(self):
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "TELEGRAM_BOT_TOKEN": "123456:ABC-DEF",
+            "TELEGRAM_CHAT_ID": "-1001234567890",
+        }
+        script = (
+            "import sys; sys.path.insert(0, %r); import server; "
+            "server.check_bot_health = lambda: (_ for _ in ()).throw("
+            "server.TelegramAPIError('HTTP 401: Unauthorized')); "
+            "sys.argv = ['server.py', '--check']; server.main()"
+        ) % str(Path(__file__).resolve().parent.parent)
+        result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Bot auth failure", result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+
+
 if __name__ == "__main__":
 
     unittest.main()
